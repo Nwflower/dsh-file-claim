@@ -19,6 +19,7 @@
 // 身份：exec.agent.id / agent.id（等价 DSH_SESSION_ID）。失败大声、绝不静默吞掉。
 
 import { join } from 'node:path'
+import { existsSync } from 'node:fs'
 import { mkdtemp, writeFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { run, normPath, loadRegistry, pathConflict } from './claim.mjs'
@@ -57,17 +58,26 @@ function agentId(agent) {
 }
 
 // 会话 cwd → 工作区根（workspaceRegistry 解析失败/不可用时回退 cwd）
+// 守卫：会话头里的 cwd 可能来自其他 OS/上下文（如 WSL 的 /root/test、/mnt/d/...）。
+// 在 Windows 上 Node 会把 POSIX 绝对路径解析到当前盘根（resolve('/root/x') → 'C:\root\x'），
+// 曾导致在 C 盘根部落地幽灵目录。仅接受当前系统形态且真实存在的路径；否则视为
+// 无工作区（返回 null，调用方按既有逻辑放行）。
 async function resolveRepoRoot(ctx, cwd) {
   const ws = ctx.get('workspaceRegistry')
+  let root
   if (ws && typeof ws.resolveByPath === 'function') {
     try {
       const w = await ws.resolveByPath(cwd)
-      if (w && typeof w.path === 'string') return w.path
+      if (w && typeof w.path === 'string') root = w.path
     } catch {
       // 解析失败回退 cwd，不阻断
     }
   }
-  return cwd
+  if (root === undefined) root = cwd
+  if (typeof root !== 'string' || root === '') return null
+  if (process.platform === 'win32' && !/^[A-Za-z]:[\\/]/.test(root)) return null
+  if (!existsSync(root)) return null
+  return root
 }
 
 // 构造 claim.mjs run() 的上下文（状态目录 = 工作区根的 .dsh-file-claim/）
@@ -445,6 +455,7 @@ async function guardDenyReason(ctx, config, exec) {
   const cwd = agent && agent.session && agent.session.header ? agent.session.header.cwd : undefined
   if (!cwd) return null
   const repoRoot = await resolveRepoRoot(ctx, cwd)
+  if (!repoRoot) return null // 工作区根不可用（跨系统路径/不存在）→ 放行
   const stateDir = join(repoRoot, config.stateDirName)
   let reg
   try {
