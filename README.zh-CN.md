@@ -75,6 +75,7 @@ guardex、agent-orchestrator、blackboard-mcp、mclaude、ruah-orch、knot 等�
 | 冲突处理 | **pending 异步区 + git 三路合并**——先写入、对方释放后干净合并 | 只能等待/拒绝（「锁→写→释放」） |
 | 目标平台 | **DSH 原生**——身份、工具、事件、守卫、命令全集成 | Claude Code / Codex hooks；无一面向 DSH |
 | 平台支持 | 零依赖 Node，**Windows 友好** | Bash/jq/flock 方案偏 macOS/Linux；guardex 无原生 Windows |
+| 存储 | **工作区边车**——`<file>.dshclaim` 贴在被保护文件旁（`.agentlock` 惯例） | 中央状态目录（`.coord/`、`~/.claude/…`）或 worktree 硬隔离 |
 | 强制层 | 工具层协作式护栏（fail-open，与品类事实标准一致） | hook 拦截/声明式锁；头部工具退化为 worktree 硬隔离 |
 
 ## 安装
@@ -183,7 +184,6 @@ shell 路径解析（`bash`/`pwsh`）为尽力而为：只提取**重定向目�
 | 键 | 默认 | 含义 |
 | --- | --- | --- |
 | `staleMs` | `7200000`（2h） | 心跳过期多久视为 stale |
-| `stateDirName` | `.dsh/dsh-file-claim` | 工作区根下的注册表 + 待合并区目录名（≤0.1.7 的平铺 `.dsh-file-claim/` 会被一次性继承；显式配置为该名字则沿用旧位置、不迁移） |
 | `guard` | `true` | 设 `false` 关闭 pre-execute 写入守卫 |
 | `guardCommit` | `false` | 可选：额外拦截 `git commit` 显式提交其他会话活跃认领的路径 |
 | `heartbeatMs` | `600000`（10min） | 兜底心跳间隔 |
@@ -197,28 +197,46 @@ shell 路径解析（`bash`/`pwsh`）为尽力而为：只提取**重定向目�
         guardCommit: true       # 同时守卫显式 git commit
 ```
 
-认领注册表与待合并区位于 `<工作区根>/<stateDirName>/`（0.2.0 起默认 `<工作区根>/.dsh/dsh-file-claim/`）
-——建议加入 `.gitignore`。工作区仍存在 ≤0.1.7 的平铺 `.dsh-file-claim/` 目录时，第一次工具/命令调用会
-**复制**继承其中的注册表、审计日志与待合并条目到新位置（旧目录原样保留——确认新目录无误后可手动删除）；
-继承发生前的写入守卫也直接读旧目录，升级期间保护无缝衔接。同一工作区**混跑** 0.1.7 与 0.2.0 会话时，
-复制之后两边不共享状态——升级时请先结束或重启旧会话。状态跨重启保留；绝不触碰 `.git/`。
+0.2.0 起状态以**工作区边车文件**存储——锁状态贴着被保护的文件走（对标 claude-code-file-locks 的
+`.agentlock` 惯例；之所以不造命名空间目录，是因为 DSH 并没有在工作区保留任何 `.dsh/` 之类的约定目录）：
+
+```text
+README.md.dshclaim                 认领边车（JSON：version, path, tag, note, startedAt, lastSeenAt, pid）
+README.md.dshpending/              待合并边车（content / base / meta.json），与被保护文件同目录
+.dsh-file-claim.audit.jsonl        工作区全局审计日志（追加式，位于仓库根）
+.dsh-file-claim.lock               瞬态跨进程互斥锁（仅在变更时短暂存在）
+```
+
+建议加入 `.gitignore`：
+
+```gitignore
+*.dshclaim
+*.dshpending/
+.dsh-file-claim.audit.jsonl
+.dsh-file-claim.lock
+```
+
+工作区仍存在 ≤0.1.7 的平铺 `.dsh-file-claim/` 目录（或未发布 0.2.0 的 `.dsh/dsh-file-claim/`）时，第一次
+工具/命令调用会**迁移**成边车（旧目录原样保留——确认无误后可手动删除；其 `registry.json` 改名为
+`registry.json.migrated` 作为幂等标记）；迁移发生前的写入守卫也直接读旧注册表，升级期间保护无缝衔接。
+状态跨重启保留；绝不触碰 `.git/`。
 
 ## 审计日志
 
 每个业务变更——claim、接管、release、pending 写/apply/drop、prune、drop——都以一行 JSON
-追加到 `<stateDir>/audit.jsonl`（`{ at, tag, type, paths/path, detail }`），供追溯与崩溃后核对。
+追加到 `.dsh-file-claim.audit.jsonl`（`{ at, tag, type, paths/path, detail }`），供追溯与崩溃后核对。
 心跳**刻意不记**（避免噪音）。`node claim.mjs audit [n]` 打印最近 `n` 条（默认 10）；
 `claim_status` 恒显示最近 3 条。审计只追加、不参与也不改变认领语义；审计写入失败只会提示
 警告行，不阻断操作。文件超过 1MB 自动轮转（保留最近一半 + 新条目），不会无限增长。
 
 ## Pending 合并区
 
-存储布局（`<工作区根>/<stateDirName>/pending/` 下）：
+存储布局（被保护文件旁的边车目录）：
 
 ```text
-pending/<relpath>/content     待合并的新文件内容
-pending/<relpath>/base        写入时 git HEAD 版本（合并 base）
-pending/<relpath>/meta.json   { pender, claimedBy, at, baseSha }
+<relpath>.dshpending/content     待合并的新文件内容
+<relpath>.dshpending/base        写入时 git HEAD 版本（合并 base）
+<relpath>.dshpending/meta.json   { pender, claimedBy, at, baseSha }
 ```
 
 写入条件：`pending_write` 要求目标被其他会话**活跃**认领——否则应 `claim_files` 后直接写。
@@ -253,9 +271,10 @@ apply 语义（`pending_apply`）：用 `git merge-file` 对 `current × base ×
 **支持多仓库并行吗？** 支持。认领根 = 会话 cwd 解析出的工作区（`workspaceRegistry`），
 无工作区时回退 cwd——多仓库天然隔离。
 
-**状态存在哪？** `<工作区根>/.dsh/dsh-file-claim/`（注册表、待合并区、审计）。建议加入
+**状态存在哪？** 工作区边车文件：每个被认领文件旁的 `<目标>.dshclaim`、每个待合并目标旁的
+`<目标>.dshpending/`、仓库根的 `.dsh-file-claim.audit.jsonl`。按上面的 gitignore 规则加入
 `.gitignore`；跨重启保留，绝不触碰 `.git/`。从 ≤0.1.7 升级的工作区，旧 `.dsh-file-claim/`
-里的状态会在第一次工具/命令调用时复制到新位置（旧目录保留，确认后可手动删除）。
+里的状态会在第一次工具/命令调用时迁移成边车（旧目录保留，确认后可手动删除）。
 
 **为什么模型看不到 claim 工具？** 模型可见工具取决于部署的工具展示/限制（与所有插件工具
 相同）。插件经 `ctx.tools.register` 全局注册，与官方工具包同一路径。
@@ -263,8 +282,8 @@ apply 语义（`pending_apply`）：用 `git merge-file` 对 `current × base ×
 **pending 条目无法合并怎么办？** 条目保留并附原因（仍被占用 / 缺 base / 冲突 / 文件缺失）。
 用 `pending_show` 查看、`pending_apply` / `pending_drop` 处理——绝不盲合。
 
-**registry 与审计文件会无限增长吗？** 不会。stale 会话在心跳间隔被**自动清理**（离开会话的
-记录不会累积）；`audit.jsonl` 超 1MB 自动轮转。两者在正常使用下都保持有界。
+**认领边车与审计文件会无限增长吗？** 不会。stale 会话的边车在心跳间隔被**自动清理**（离开会话的
+记录不会累积）；`.dsh-file-claim.audit.jsonl` 超 1MB 自动轮转。两者在正常使用下都保持有界。
 
 ## 开发
 

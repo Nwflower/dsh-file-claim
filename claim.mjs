@@ -9,14 +9,25 @@
 //   - claim 独占认领：他人活跃占用时拒绝；会话崩溃后心跳过期（默认 2h）视为
 //     stale，可用 --force 接管（被接管者丢掉的只有认领，文件内容不受影响）。
 //   - sync 刷新心跳并更新备注；每次 commit/push 后应调用一次。
-//   - release 释放认领；状态只在 stateDir 下，绝不触碰 .git/。
+//   - release 释放认领；状态绝不触碰 .git/。
 //   - pending 待合并区：他人活跃占用时，把「改好的新内容 + git HEAD base」写入
 //     待合并区；持有者 release（解锁）时检查提示；pending apply 用 git merge-file
 //     三路合并（current × base × pending），无冲突自动落盘、冲突写标记留条目、
 //     base 缺失拒盲合、apply 要求无活跃占用。
 //
+// 存储（0.2.0 起，工作区边车文件模式——锁状态贴着被保护的文件走，不在工作区根
+// 造命名空间目录，对标 claude-code-file-locks 的 .agentlock 边车惯例）：
+//   - 认领边车：<目标>.dshclaim（目标 '.' 时为仓库根 .dshclaim），JSON
+//     { version, path, tag, note, startedAt, lastSeenAt, pid }，与目标同目录。
+//   - 待合并边车：<目标>.dshpending/ 目录，内含 { content, base, meta.json }。
+//   - 审计：仓库根 .dsh-file-claim.audit.jsonl（工作区全局，追加式）。
+//   - 互斥锁：仓库根 .dsh-file-claim.lock（瞬态，'wx' 独占创建）。
+//   认领覆盖探测 = 精确 + 祖先逐级存在性检查 +（目标是目录时）子树边车扫描；
+//   枚举类操作（status/sync/prune/release --all）递归扫描工作区，跳过 .git/ 与
+//   node_modules/（写面守卫对这两处路径仍按精确/祖先探测生效，只是不出现在枚举里）。
+//
 // 身份默认取环境变量 DSH_SESSION_ID（DSH 注入，每个 Agent 会话唯一），
-// 可用 --as <tag> 覆盖。测试用 ctx.stateDir / ctx.now / ctx.mergeFile 注入。
+// 可用 --as <tag> 覆盖。测试用 ctx.repoRoot / ctx.now / ctx.mergeFile 注入。
 //
 // 用法速查：
 //   node claim.mjs new
@@ -29,13 +40,13 @@
 //   node claim.mjs pending <path> <内容文件|-表示stdin>   # 写入待合并区
 //   node claim.mjs pending list | show <path> | apply <path> | drop <path>
 
-import { open, readFile, rename, stat, unlink, writeFile, mkdir, copyFile, readdir, appendFile } from 'node:fs/promises'
+import { open, readFile, rename, stat, unlink, writeFile, mkdir, copyFile, readdir, appendFile, rmdir } from 'node:fs/promises'
 import { spawnSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
-import { join, relative, resolve, sep } from 'node:path'
+import { join, relative, resolve, sep, dirname } from 'node:path'
 import { randomBytes } from 'node:crypto'
 import { tmpdir } from 'node:os'
-import { rmSync } from 'node:fs'
+import { rmSync, existsSync } from 'node:fs'
 
 // 默认仓库根 = 本模块所在目录（CLI 直跑语义）；宿主集成时由 index.mjs 传 ctx.repoRoot。
 const MODULE_ROOT = fileURLToPath(new URL('.', import.meta.url)).replace(/[\\/]+$/, '')
@@ -44,9 +55,15 @@ const LOCK_TIMEOUT_MS = 10_000
 const LOCK_POLL_MS = 100
 const LOCK_STALE_MS = 60_000
 
-export function stateDirOf(env, repoRoot) {
-  return env.DSH_SESSION_STATE || join(repoRoot, 'dev', 'sessions')
-}
+const LOCK_FILE = '.dsh-file-claim.lock'
+const AUDIT_FILE = '.dsh-file-claim.audit.jsonl'
+const CLAIM_SUFFIX = '.dshclaim'
+const PENDING_SUFFIX = '.dshpending'
+// 旧中央注册表目录（≤0.1.7 平铺 / 未发布 0.2.0 的 .dsh/ 形态），迁移后不再读写。
+const LEGACY_DIRS = ['.dsh-file-claim', join('.dsh', 'dsh-file-claim')]
+// 枚举扫描跳过的目录（写面守卫对这两处仍按精确/祖先探测生效）。
+const SKIP_DIRS = new Set(['.git', 'node_modules'])
+
 export function staleMsOf(env) {
   const n = Number(env.DSH_SESSION_STALE_MS)
   return Number.isFinite(n) && n > 0 ? n : DEFAULT_STALE_MS
@@ -81,96 +98,186 @@ export function pathConflict(claimed, wanted) {
   return claimed.some((c) => wanted.some((w) => claimsOverlap(c, w)))
 }
 
-// ---------- 注册表读写（原子：临时文件 + rename） ----------
-
-async function ensureStateDir(dir) {
-  await mkdir(dir, { recursive: true })
+// rel 的逐级祖先（含 '.'），如 'a/b/c.md' → ['a', 'a/b', '.']；'.' → []。
+function ancestorsOf(rel) {
+  if (rel === '.') return []
+  const parts = rel.split('/')
+  const out = []
+  for (let i = 1; i < parts.length; i++) out.push(parts.slice(0, i).join('/'))
+  out.push('.')
+  return out
 }
 
-export async function loadRegistry(stateDir) {
-  await ensureStateDir(stateDir)
+// ---------- 边车路径与读写 ----------
+
+export function claimSidecarPath(repoRoot, rel) {
+  return rel === '.' ? join(repoRoot, CLAIM_SUFFIX) : join(repoRoot, rel + CLAIM_SUFFIX)
+}
+
+export function pendingSidecarDir(repoRoot, rel) {
+  return join(repoRoot, rel + PENDING_SUFFIX)
+}
+
+// 读单个认领边车：无 → null；损坏 → 抛错（大声，不静默吞）。
+export async function readClaim(repoRoot, rel) {
+  const file = claimSidecarPath(repoRoot, rel)
+  let raw
   try {
-    const raw = await readFile(join(stateDir, 'registry.json'), 'utf8')
-    const reg = JSON.parse(raw)
-    if (!reg || typeof reg !== 'object' || typeof reg.sessions !== 'object') {
-      throw new Error('registry.json 结构损坏')
-    }
-    return reg
+    raw = await readFile(file, 'utf8')
   } catch (e) {
-    if (e.code === 'ENOENT') return { version: 1, sessions: {} }
+    if (e.code === 'ENOENT') return null
     throw e
   }
-}
-
-export async function saveRegistry(stateDir, reg) {
-  const tmp = join(stateDir, 'registry.json.tmp')
-  await writeFile(tmp, JSON.stringify(reg, null, 2) + '\n', 'utf8')
-  await rename(tmp, join(stateDir, 'registry.json'))
-}
-
-// ---------- 操作审计（audit.jsonl，append 一行一个事件） ----------
-//
-// 记录业务变更（claim/release/接管/pending 写·apply·drop/prune/drop），供追溯与
-// 崩溃后核对。心跳（sync）不记——避免噪音。审计是附加记录，不参与协议语义；
-// 写入失败不阻断操作（append 单行原子，失败只会丢这一条）。
-// 文件超过 auditMaxBytes（默认 1MB）时轮转：保留最近一半条目 + 新条目，防止无限增长
-// （调用方持有独占锁，读-截断-写安全）。
-
-const DEFAULT_AUDIT_MAX_BYTES = 1024 * 1024
-
-export async function appendAudit(ctx, entry) {
+  let d
   try {
-    const file = join(ctx.stateDir, 'audit.jsonl')
-    const st = await stat(file).catch(() => null)
-    if (st && st.size > (ctx.auditMaxBytes || DEFAULT_AUDIT_MAX_BYTES)) {
-      const raw = await readFile(file, 'utf8')
-      const lines = raw.split('\n').filter(Boolean)
-      const keep = lines.slice(-Math.max(1, Math.floor(lines.length / 2)))
-      const tmp = file + '.tmp'
-      await writeFile(tmp, keep.join('\n') + '\n' + JSON.stringify(entry) + '\n', 'utf8')
-      await rename(tmp, file)
-      return null
-    }
-    await appendFile(file, JSON.stringify(entry) + '\n', 'utf8')
-    return null
-  } catch (e) {
-    return '审计写入失败（不影响操作）：' + (e && e.message ? e.message : String(e))
-  }
-}
-
-// 读最近 count 条审计（倒序，最新在前）；文件不存在返回 []。
-export async function readAudit(stateDir, count = 10) {
-  try {
-    const raw = await readFile(join(stateDir, 'audit.jsonl'), 'utf8')
-    const all = raw
-      .split('\n')
-      .filter(Boolean)
-      .map((l) => {
-        try {
-          return JSON.parse(l)
-        } catch {
-          return null
-        }
-      })
-      .filter(Boolean)
-    return all.slice(-count).reverse()
+    d = JSON.parse(raw)
   } catch {
-    return []
+    throw new Error('认领边车损坏：' + file)
+  }
+  if (!d || typeof d !== 'object' || typeof d.tag !== 'string') {
+    throw new Error('认领边车损坏：' + file)
+  }
+  return d
+}
+
+async function writeClaim(repoRoot, rel, data) {
+  const file = claimSidecarPath(repoRoot, rel)
+  await mkdir(dirname(file), { recursive: true })
+  const tmp = file + '.tmp-' + randomBytes(4).toString('hex')
+  await writeFile(tmp, JSON.stringify(data, null, 2) + '\n', 'utf8')
+  await rename(tmp, file)
+}
+
+async function removeClaim(repoRoot, rel) {
+  const file = claimSidecarPath(repoRoot, rel)
+  try {
+    await unlink(file)
+  } catch (e) {
+    if (e.code !== 'ENOENT') throw e
+  }
+  await pruneEmptyDirs(repoRoot, dirname(file))
+}
+
+// 移除后清理空父目录（仅限仓库根内、且为空），避免为不存在的目标留下空壳目录。
+async function pruneEmptyDirs(repoRoot, dir) {
+  const rootResolved = resolve(repoRoot)
+  let cur = resolve(dir)
+  while (cur !== rootResolved && cur.startsWith(rootResolved + sep)) {
+    try {
+      await rmdir(cur) // 只删空目录；非空抛 ENOTEMPTY → 停止
+    } catch {
+      break
+    }
+    cur = dirname(cur)
   }
 }
 
-function fmtAuditEntry(e) {
-  const who = e.tag ? ' ' + e.tag : ''
-  const what = e.paths && e.paths.length ? ' ' + e.paths.join(', ') : e.path ? ' ' + e.path : ''
-  return '  ' + fmtTime(e.at) + who + ' ' + e.type + what + (e.detail ? '（' + e.detail + '）' : '')
+// 递归收集认领边车 [{ rel, data }]；跳过 .git/、node_modules/ 与 *.dshpending/ 目录。
+async function walkClaimSidecars(walkRoot, baseRoot) {
+  const out = []
+  async function walk(dir) {
+    let entries
+    try {
+      entries = await readdir(dir, { withFileTypes: true })
+    } catch {
+      return
+    }
+    for (const e of entries) {
+      const full = join(dir, e.name)
+      if (e.isDirectory()) {
+        if (SKIP_DIRS.has(e.name) || e.name.endsWith(PENDING_SUFFIX)) continue
+        await walk(full)
+      } else if (e.name.endsWith(CLAIM_SUFFIX)) {
+        const rel = relative(baseRoot, full).replace(/\\/g, '/').slice(0, -CLAIM_SUFFIX.length)
+        const data = await readClaim(baseRoot, rel === '' ? '.' : rel)
+        if (data) out.push({ rel: rel === '' ? '.' : rel, data })
+      }
+    }
+  }
+  await walk(walkRoot)
+  return out
 }
 
-// ---------- 互斥锁（'wx' 独占创建，跨进程原子） ----------
-// withLock 导出供 index.mjs 复用：状态目录一次性继承迁移同样需要持新目录锁串行。
+// 探测与 target 重叠的全部认领边车（精确 + 祖先 + 目录目标的子树），返回 [{ rel, data }]。
+async function probeOverlapping(repoRoot, target) {
+  const out = []
+  const seen = new Set()
+  for (const p of [target, ...ancestorsOf(target)]) {
+    const data = await readClaim(repoRoot, p)
+    if (data && !seen.has(p)) {
+      out.push({ rel: p, data })
+      seen.add(p)
+    }
+  }
+  const fullTarget = target === '.' ? repoRoot : join(repoRoot, target)
+  let isDir = false
+  try {
+    isDir = (await stat(fullTarget)).isDirectory()
+  } catch {
+    isDir = false
+  }
+  if (target === '.' || isDir) {
+    for (const { rel, data } of await walkClaimSidecars(fullTarget, repoRoot)) {
+      if (!seen.has(rel)) {
+        out.push({ rel, data })
+        seen.add(rel)
+      }
+    }
+  }
+  return out
+}
 
-async function acquireLock(stateDir) {
-  await ensureStateDir(stateDir)
-  const lockPath = join(stateDir, '.lock')
+// ---------- 会话身份与存活判定 ----------
+
+// 进程存活检查（跨平台）：pid 存在返回 true（EPERM = 存在但无权限发信号，也算存活）。
+function isPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (e) {
+    return e && e.code === 'EPERM'
+  }
+}
+
+// 孤儿边车：记录了 pid 且该进程已死 → 崩溃/强杀残留，**不等 staleMs 立即清除**。
+// 进程级身份是对「异常中断快速自愈」的补充：认领时对冲突路径就地清扫，prune/sync 全量清扫；
+// 无 pid 的旧记录仍走 stale 慢速兜底。
+function isOrphan(data) {
+  return Number.isInteger(data.pid) && data.pid > 0 && !isPidAlive(data.pid)
+}
+
+// 活跃判定：心跳未过期（与 0.1.7 一致，以 lastSeenAt 为准）。
+function isActive(data, now, staleMs) {
+  return now - (Number(data.lastSeenAt) || 0) <= staleMs
+}
+
+// 阻断判定：活跃（心跳未过期）且非孤儿（pid 已死 → 崩溃残留，立即失效不等 stale）。
+function blocksAsActive(data, now, staleMs) {
+  return !isOrphan(data) && isActive(data, now, staleMs)
+}
+
+export function resolveTag(argv, env) {
+  const idx = argv.indexOf('--as')
+  const v = idx !== -1 ? argv[idx + 1] : undefined
+  if (v && !v.startsWith('-')) return v
+  return env.DSH_SESSION_ID || null
+}
+
+function fmtTime(ts) {
+  return new Date(ts).toLocaleString('zh-CN', { hour12: false })
+}
+
+function fmtDuration(ms) {
+  const m = Math.round(ms / 60000)
+  return m < 1 ? '不足 1 分钟' : m < 60 ? m + ' 分钟' : Math.round(m / 60) + ' 小时'
+}
+
+// ---------- 互斥锁（'wx' 独占创建，跨进程原子；仓库根 .dsh-file-claim.lock） ----------
+
+async function acquireLock(repoRoot) {
+  await mkdir(repoRoot, { recursive: true })
+  const lockPath = join(repoRoot, LOCK_FILE)
   const deadline = Date.now() + LOCK_TIMEOUT_MS
   for (;;) {
     try {
@@ -197,97 +304,240 @@ async function acquireLock(stateDir) {
   }
 }
 
-async function releaseLock(stateDir) {
-  await unlink(join(stateDir, '.lock')).catch(() => {})
+async function releaseLock(repoRoot) {
+  await unlink(join(repoRoot, LOCK_FILE)).catch(() => {})
 }
 
-export async function withLock(stateDir, fn) {
-  await acquireLock(stateDir)
+async function withLock(repoRoot, fn) {
+  await acquireLock(repoRoot)
   try {
     return await fn()
   } finally {
-    await releaseLock(stateDir)
+    await releaseLock(repoRoot)
   }
 }
 
-// ---------- 会话身份 ----------
+// ---------- 旧中央注册表读取（≤0.1.7 / 未发布 0.2.0，仅供守卫只读兼容与迁移） ----------
 
-// 进程存活检查（跨平台）：pid 存在返回 true（EPERM = 存在但无权限发信号，也算存活）。
-function isPidAlive(pid) {
-  if (!Number.isInteger(pid) || pid <= 0) return false
+export async function loadRegistry(stateDir) {
+  await mkdir(stateDir, { recursive: true })
   try {
-    process.kill(pid, 0)
-    return true
+    const raw = await readFile(join(stateDir, 'registry.json'), 'utf8')
+    const reg = JSON.parse(raw)
+    if (!reg || typeof reg !== 'object' || typeof reg.sessions !== 'object') {
+      throw new Error('registry.json 结构损坏')
+    }
+    return reg
   } catch (e) {
-    return e && e.code === 'EPERM'
+    if (e.code === 'ENOENT') return { version: 1, sessions: {} }
+    throw e
   }
 }
 
-// 孤儿会话清理：会话记录了 pid 且该进程已死 → 崩溃/强杀残留，**不等 staleMs 立即清除**。
-// 进程级身份是对「异常中断快速自愈」的补充：任何会话活动（sync/claim/release/prune）都会
-// 触发扫描；无 pid 的旧记录仍走 stale 慢速兜底。同机多实例共享工作区时，一个实例崩溃，
-// 其他实例的活动即清理其残留。
-function sweepOrphans(reg) {
-  const dead = []
-  for (const [tag, s] of Object.entries(reg.sessions)) {
-    if (Number.isInteger(s.pid) && s.pid > 0 && !isPidAlive(s.pid)) {
-      delete reg.sessions[tag]
-      dead.push(tag)
+// 仍含 registry.json 的旧中央目录（迁移标记改名后即不再返回）。
+export function legacyRegistryDirs(repoRoot) {
+  return LEGACY_DIRS.map((d) => join(repoRoot, d)).filter((d) => existsSync(join(d, 'registry.json')))
+}
+
+// 一次性迁移：旧中央目录 → 边车形态。持仓库根锁；registry.json 改名 registry.json.migrated
+// 作幂等标记（旧目录其余内容保留，供人工核对后删除）。返回写入的认领边车数。
+export async function migrateLegacyDir(repoRoot, legacyDir, now) {
+  return withLock(repoRoot, async () => {
+    const regPath = join(legacyDir, 'registry.json')
+    if (!existsSync(regPath)) return { count: 0 }
+    const reg = JSON.parse(await readFile(regPath, 'utf8'))
+    let count = 0
+    for (const [tag, s] of Object.entries(reg.sessions || {})) {
+      for (const c of s.claims || []) {
+        const n = normPath(c, repoRoot)
+        if (n === null) continue
+        await writeClaim(repoRoot, n, {
+          version: 1,
+          path: n,
+          tag,
+          note: s.note || '',
+          startedAt: s.startedAt || now,
+          lastSeenAt: s.lastSeenAt || now,
+          pid: s.pid,
+        })
+        count++
+      }
+    }
+    await migrateLegacyPending(repoRoot, legacyDir)
+    await migrateLegacyAudit(repoRoot, legacyDir, now)
+    await rename(regPath, regPath + '.migrated')
+    return { count }
+  })
+}
+
+async function migrateLegacyPending(repoRoot, legacyDir) {
+  const root = join(legacyDir, 'pending')
+  async function walk(dir) {
+    let entries
+    try {
+      entries = await readdir(dir, { withFileTypes: true })
+    } catch {
+      return
+    }
+    for (const e of entries) {
+      const full = join(dir, e.name)
+      if (e.isDirectory()) {
+        await walk(full)
+      } else if (e.name === 'meta.json') {
+        const rel = relative(root, dir).replace(/\\/g, '/')
+        const dest = pendingSidecarDir(repoRoot, rel)
+        await mkdir(dest, { recursive: true })
+        await copyFile(full, join(dest, 'meta.json'))
+        await copyFile(join(dir, 'content'), join(dest, 'content')).catch(() => {}) // 缺 content/base 不阻断迁移
+        await copyFile(join(dir, 'base'), join(dest, 'base')).catch(() => {})
+      }
     }
   }
-  return dead
+  await walk(root)
 }
 
-export function resolveTag(argv, env) {
-  const idx = argv.indexOf('--as')
-  const v = idx !== -1 ? argv[idx + 1] : undefined
-  if (v && !v.startsWith('-')) return v
-  return env.DSH_SESSION_ID || null
+async function migrateLegacyAudit(repoRoot, legacyDir, now) {
+  const src = join(legacyDir, 'audit.jsonl')
+  let lines = []
+  try {
+    lines = (await readFile(src, 'utf8')).split('\n').filter(Boolean)
+  } catch {
+    lines = []
+  }
+  const migratedBy = legacyDir ? legacyDir.replace(/\\/g, '/').split('/').pop() : ''
+  const marker = JSON.stringify({ at: now, tag: '', type: 'migrate', path: migratedBy })
+  await appendFile(join(repoRoot, AUDIT_FILE), [...lines, marker].join('\n') + '\n', 'utf8')
 }
 
-function fmtTime(ts) {
-  return new Date(ts).toLocaleString('zh-CN', { hour12: false })
+// ---------- 操作审计（.dsh-file-claim.audit.jsonl，append 一行一个事件） ----------
+//
+// 记录业务变更（claim/release/接管/pending 写·apply·drop/prune/drop/迁移），供追溯与
+// 崩溃后核对。心跳（sync）不记——避免噪音。审计是附加记录，不参与协议语义；
+// 写入失败不阻断操作（append 单行原子，失败只会丢这一条）。
+// 文件超过 auditMaxBytes（默认 1MB）时轮转：保留最近一半条目 + 新条目，防止无限增长
+// （调用方持有独占锁，读-截断-写安全）。
+
+const DEFAULT_AUDIT_MAX_BYTES = 1024 * 1024
+
+export async function appendAudit(ctx, entry) {
+  try {
+    const file = join(ctx.repoRoot, AUDIT_FILE)
+    const st = await stat(file).catch(() => null)
+    if (st && st.size > (ctx.auditMaxBytes || DEFAULT_AUDIT_MAX_BYTES)) {
+      const raw = await readFile(file, 'utf8')
+      const lines = raw.split('\n').filter(Boolean)
+      const keep = lines.slice(-Math.max(1, Math.floor(lines.length / 2)))
+      const tmp = file + '.tmp'
+      await writeFile(tmp, keep.join('\n') + '\n' + JSON.stringify(entry) + '\n', 'utf8')
+      await rename(tmp, file)
+      return null
+    }
+    await appendFile(file, JSON.stringify(entry) + '\n', 'utf8')
+    return null
+  } catch (e) {
+    return '审计写入失败（不影响操作）：' + (e && e.message ? e.message : String(e))
+  }
 }
 
-function fmtDuration(ms) {
-  const m = Math.round(ms / 60000)
-  return m < 1 ? '不足 1 分钟' : m < 60 ? m + ' 分钟' : Math.round(m / 60) + ' 小时'
+// 读最近 count 条审计（倒序，最新在前）；文件不存在返回 []。
+export async function readAudit(repoRoot, count = 10) {
+  try {
+    const raw = await readFile(join(repoRoot, AUDIT_FILE), 'utf8')
+    const all = raw
+      .split('\n')
+      .filter(Boolean)
+      .map((l) => {
+        try {
+          return JSON.parse(l)
+        } catch {
+          return null
+        }
+      })
+      .filter(Boolean)
+    return all.slice(-count).reverse()
+  } catch {
+    return []
+  }
 }
 
-// ---------- 命令（ctx: { stateDir, repoRoot, tag, now, env, staleMs }） ----------
+function fmtAuditEntry(e) {
+  const who = e.tag ? ' ' + e.tag : ''
+  const what = e.paths && e.paths.length ? ' ' + e.paths.join(', ') : e.path ? ' ' + e.path : ''
+  return '  ' + fmtTime(e.at) + who + ' ' + e.type + what + (e.detail ? '（' + e.detail + '）' : '')
+}
+
+// ---------- 只读守卫 ----------
+
+// 返回 targets 中被「其他活跃会话」认领的路径描述列表（[] = 放行）。只读，绝不写盘、
+// 绝不触发迁移：边车精确/祖先/子树探测 + 未迁移旧中央 registry 一并计算。守卫自身
+// 的读取错误一律吞掉（fail-open，不因本插件破坏正常写入）。
+export async function guardHits(repoRoot, targets, { tag, now, staleMs }) {
+  const hits = []
+  for (const t of targets) {
+    const n = normPath(t, repoRoot)
+    if (!n) continue
+    const holders = []
+    try {
+      for (const { data } of await probeOverlapping(repoRoot, n)) {
+        if (data.tag !== tag && blocksAsActive(data, now, staleMs)) holders.push(data.tag)
+      }
+    } catch {
+      // 边车不可读 → 该目标放行
+    }
+    for (const dir of legacyRegistryDirs(repoRoot)) {
+      try {
+        const reg = await loadRegistry(dir)
+        for (const [s, sess] of Object.entries(reg.sessions || {})) {
+          if (s !== tag && pathConflict(sess.claims, [n]) && now - (sess.lastSeenAt || 0) <= staleMs) holders.push(s)
+        }
+      } catch {
+        // 旧 registry 不可读 → 放行
+      }
+    }
+    const uniq = [...new Set(holders)]
+    if (uniq.length) hits.push(n + '（' + uniq.join('、') + '）')
+  }
+  return hits
+}
+
+// ---------- 命令（ctx: { repoRoot, tag, now, env, staleMs }） ----------
 
 function cmdNew() {
   return { code: 0, lines: ['s-' + randomBytes(4).toString('hex')] }
 }
 
-// 只读；registry.json 经原子 rename 写入，读到的永远是完整版本，无需拿锁。
+// 只读；边车经原子 rename 写入，读到的永远是完整版本，无需拿锁。
 async function cmdStatus(ctx) {
-  const reg = await loadRegistry(ctx.stateDir)
+  const all = await walkClaimSidecars(ctx.repoRoot, ctx.repoRoot)
+  const byTag = new Map()
+  for (const { rel, data } of all) {
+    if (!byTag.has(data.tag)) byTag.set(data.tag, [])
+    byTag.get(data.tag).push({ rel, data })
+  }
   const lines = []
-  const tags = Object.keys(reg.sessions)
+  const tags = [...byTag.keys()]
   if (tags.length === 0) {
     lines.push('当前没有登记的会话。')
   }
   for (const t of tags.sort()) {
-    const s = reg.sessions[t]
-    const stale = ctx.now - s.lastSeenAt > ctx.staleMs
+    const sides = byTag.get(t).sort((a, b) => a.rel.localeCompare(b.rel))
+    const lastSeenAt = Math.max(...sides.map((s) => s.data.lastSeenAt || 0))
+    const startedAt = Math.min(...sides.map((s) => s.data.startedAt || lastSeenAt))
+    const note = sides.map((s) => s.data.note).find(Boolean) || ''
+    const stale = ctx.now - lastSeenAt > ctx.staleMs
     const me = t === ctx.tag ? '（本会话）' : ''
     lines.push('会话 ' + t + ' ' + me + (stale ? ' [stale]' : ' [活跃]'))
-    lines.push('  开始于 ' + fmtTime(s.startedAt) + '，最近心跳 ' + fmtDuration(ctx.now - s.lastSeenAt) + ' 前')
-    if (s.note) lines.push('  备注：' + s.note)
-    if (s.claims.length === 0) {
-      lines.push('  认领：无')
-    } else {
-      lines.push('  认领：' + s.claims.join(', '))
-    }
+    lines.push('  开始于 ' + fmtTime(startedAt) + '，最近心跳 ' + fmtDuration(ctx.now - lastSeenAt) + ' 前')
+    if (note) lines.push('  备注：' + note)
+    lines.push('  认领：' + sides.map((s) => s.rel).join(', '))
   }
-  const pending = await listPendingEntries(ctx.stateDir)
+  const pending = await listPendingEntries(ctx.repoRoot)
   if (pending.length > 0) {
     lines.push('')
     lines.push('待合并区（' + pending.length + ' 项，用 pending apply/show/drop 处理）：')
     for (const p of pending) lines.push('  - ' + fmtPendingMeta(p.rel, p.meta))
   }
-  const recent = await readAudit(ctx.stateDir, 3)
+  const recent = await readAudit(ctx.repoRoot, 3)
   if (recent.length > 0) {
     lines.push('')
     lines.push('最近审计（audit [n] 查看全部）：')
@@ -298,24 +548,38 @@ async function cmdStatus(ctx) {
 
 async function cmdAudit(ctx, countArg) {
   const n = countArg ? Math.min(50, Math.max(1, Number(countArg) || 10)) : 10
-  const entries = await readAudit(ctx.stateDir, n)
+  const entries = await readAudit(ctx.repoRoot, n)
   if (entries.length === 0) return { code: 0, lines: ['暂无审计记录。'] }
   return { code: 0, lines: ['最近审计（' + entries.length + ' 条）：', ...entries.map(fmtAuditEntry)] }
 }
 
 async function cmdSync(ctx, opts) {
-  return withLock(ctx.stateDir, async () => {
-    const reg = await loadRegistry(ctx.stateDir)
-    const dead = sweepOrphans(reg)
+  return withLock(ctx.repoRoot, async () => {
+    // 单次扫描：全量清死 pid 孤儿边车 + 刷新本会话边车心跳/备注。
+    const dead = []
+    const mine = []
+    for (const { rel, data } of await walkClaimSidecars(ctx.repoRoot, ctx.repoRoot)) {
+      if (isOrphan(data)) {
+        await removeClaim(ctx.repoRoot, rel)
+        if (!dead.includes(data.tag)) dead.push(data.tag)
+      } else if (data.tag === ctx.tag) {
+        mine.push({ rel, data })
+      }
+    }
+    const lines = []
     if (dead.length > 0) {
+      lines.push('已清理孤儿会话（进程已退出）：' + dead.join('、'))
       await appendAudit(ctx, { at: ctx.now, tag: ctx.tag, type: 'orphan-sweep', paths: dead })
     }
-    const s = reg.sessions[ctx.tag] || { startedAt: ctx.now, claims: [] }
-    s.lastSeenAt = ctx.now
-    s.pid = process.pid
-    if (opts.note !== undefined) s.note = opts.note
-    reg.sessions[ctx.tag] = s
-    await saveRegistry(ctx.stateDir, reg)
+    // 无可刷新边车（无认领）时不登记会话。
+    for (const { rel, data } of mine) {
+      await writeClaim(ctx.repoRoot, rel, {
+        ...data,
+        lastSeenAt: ctx.now,
+        pid: process.pid,
+        note: opts.note !== undefined ? opts.note : data.note,
+      })
+    }
     return cmdStatus(ctx)
   })
 }
@@ -330,52 +594,81 @@ async function cmdClaim(ctx, opts, paths) {
     if (n === null) return { code: 1, lines: ['拒绝认领 ' + p + '：路径越出仓库根'] }
     normed.push(n)
   }
-  return withLock(ctx.stateDir, async () => {
-    const reg = await loadRegistry(ctx.stateDir)
-    const dead = sweepOrphans(reg) // 先清崩溃残留，死会话不再挡认领
-    const mine = reg.sessions[ctx.tag] || { startedAt: ctx.now, claims: [] }
-    const blockers = Object.keys(reg.sessions).filter((t) => t !== ctx.tag && pathConflict(reg.sessions[t].claims, normed))
-    const active = blockers.filter((t) => ctx.now - reg.sessions[t].lastSeenAt <= ctx.staleMs)
-    if (active.length > 0) {
-      const who = active.map((t) => t + '（' + reg.sessions[t].claims.join(', ') + '）').join('；')
+  return withLock(ctx.repoRoot, async () => {
+    const lines = []
+    const orphanSwept = new Set()
+    const blockers = new Map() // tag → { rels:Set, active:bool }
+    for (const n of normed) {
+      for (const { rel, data } of await probeOverlapping(ctx.repoRoot, n)) {
+        if (data.tag === ctx.tag) continue
+        if (isOrphan(data)) {
+          await removeClaim(ctx.repoRoot, rel)
+          orphanSwept.add(data.tag)
+          continue
+        }
+        const b = blockers.get(data.tag) || { rels: new Set(), active: false }
+        b.rels.add(rel)
+        b.active = b.active || isActive(data, ctx.now, ctx.staleMs)
+        blockers.set(data.tag, b)
+      }
+    }
+    if (orphanSwept.size > 0) {
+      const swept = [...orphanSwept]
+      lines.push('已清理孤儿会话（进程已退出）：' + swept.join('、'))
+      await appendAudit(ctx, { at: ctx.now, tag: ctx.tag, type: 'orphan-sweep', paths: swept })
+    }
+    const activeBlockers = [...blockers.entries()].filter(([, b]) => b.active)
+    if (activeBlockers.length > 0) {
+      const who = activeBlockers.map(([t, b]) => t + '（' + [...b.rels].join(', ') + '）').join('；')
       return {
         code: 1,
         lines: [
+          ...lines,
           '认领失败：' + normed.join(', ') + ' 正被活跃会话占用 —— ' + who,
           '请先 status 看占用详情；等对方 release，或对方 stale 后用 --force 接管。',
         ],
       }
     }
-    const lines = []
-    if (blockers.length > 0 && !opts.force) {
+    const staleBlockers = [...blockers.entries()].filter(([, b]) => !b.active)
+    if (staleBlockers.length > 0 && !opts.force) {
       return {
         code: 1,
         lines: [
-          '认领失败：' + normed.join(', ') + ' 被 stale 会话占用（' + blockers.join('、') + '）。',
+          ...lines,
+          '认领失败：' + normed.join(', ') + ' 被 stale 会话占用（' + staleBlockers.map(([t]) => t).join('、') + '）。',
           '确认对方已不在工作后可加 --force 接管。',
         ],
       }
     }
-    for (const t of blockers) {
-      reg.sessions[t].claims = reg.sessions[t].claims.filter((c) => !normed.some((w) => claimsOverlap(c, w)))
+    for (const [t, b] of staleBlockers) {
+      for (const rel of b.rels) await removeClaim(ctx.repoRoot, rel)
       lines.push('[接管] 已从 stale 会话 ' + t + ' 收回 ' + normed.join(', '))
     }
+    // 写本会话边车（幂等合并）
     for (const n of normed) {
-      if (!mine.claims.some((c) => c === n)) mine.claims.push(n)
+      const existing = await readClaim(ctx.repoRoot, n)
+      const isMine = existing && existing.tag === ctx.tag
+      await writeClaim(ctx.repoRoot, n, {
+        version: 1,
+        path: n,
+        tag: ctx.tag,
+        note: opts.note !== undefined ? opts.note : isMine ? existing.note : '',
+        startedAt: isMine ? existing.startedAt : ctx.now,
+        lastSeenAt: ctx.now,
+        pid: process.pid,
+      })
     }
-    mine.lastSeenAt = ctx.now
-    mine.pid = process.pid
-    if (opts.note !== undefined) mine.note = opts.note
-    reg.sessions[ctx.tag] = mine
-    await saveRegistry(ctx.stateDir, reg)
-    lines.push('已认领：' + mine.claims.join(', '), '其他会话不得修改这些文件；完成后 release。')
-    if (dead.length > 0) lines.push('已清理孤儿会话（进程已退出）：' + dead.join('、'))
+    const mine = (await walkClaimSidecars(ctx.repoRoot, ctx.repoRoot))
+      .filter((s) => s.data.tag === ctx.tag)
+      .map((s) => s.rel)
+      .sort((a, b) => a.localeCompare(b.rel))
+    lines.push('已认领：' + mine.join(', '), '其他会话不得修改这些文件；完成后 release。')
     const warn = await appendAudit(ctx, {
       at: ctx.now,
       tag: ctx.tag,
-      type: blockers.length > 0 ? 'takeover' : 'claim',
+      type: staleBlockers.length > 0 ? 'takeover' : 'claim',
       paths: normed,
-      detail: blockers.length > 0 ? '接管 stale: ' + blockers.join('、') : undefined,
+      detail: staleBlockers.length > 0 ? '接管 stale: ' + staleBlockers.map(([t]) => t).join('、') : undefined,
     })
     if (warn) lines.push('⚠️ ' + warn)
     return { code: 0, lines }
@@ -383,15 +676,24 @@ async function cmdClaim(ctx, opts, paths) {
 }
 
 async function cmdRelease(ctx, opts, paths) {
-  return withLock(ctx.stateDir, async () => {
-    const reg = await loadRegistry(ctx.stateDir)
-    const dead = sweepOrphans(reg)
+  return withLock(ctx.repoRoot, async () => {
+    const lines = []
+    const dead = []
+    const mine = []
+    for (const { rel, data } of await walkClaimSidecars(ctx.repoRoot, ctx.repoRoot)) {
+      if (isOrphan(data)) {
+        await removeClaim(ctx.repoRoot, rel)
+        if (!dead.includes(data.tag)) dead.push(data.tag)
+      } else if (data.tag === ctx.tag) {
+        mine.push({ rel, data })
+      }
+    }
     if (dead.length > 0) {
+      lines.push('已清理孤儿会话（进程已退出）：' + dead.join('、'))
       await appendAudit(ctx, { at: ctx.now, tag: ctx.tag, type: 'orphan-sweep', paths: dead })
     }
-    const mine = reg.sessions[ctx.tag]
-    if (!mine || mine.claims.length === 0) {
-      return { code: 0, lines: dead.length ? ['已清理孤儿会话（进程已退出）：' + dead.join('、')] : ['本会话没有认领可释放。'] }
+    if (mine.length === 0) {
+      return { code: 0, lines: dead.length ? lines : ['本会话没有认领可释放。'] }
     }
     let toRelease = []
     if (paths.length > 0) {
@@ -401,24 +703,18 @@ async function cmdRelease(ctx, opts, paths) {
         if (n === null) return { code: 1, lines: ['拒绝释放 ' + p + '：路径越出仓库根'] }
         normed.push(n)
       }
-      toRelease = mine.claims.filter((c) => normed.some((n) => n === c))
+      toRelease = mine.filter((s) => normed.some((n) => n === s.rel)).map((s) => s.rel)
     } else if (opts.all) {
-      toRelease = [...mine.claims]
+      toRelease = mine.map((s) => s.rel)
     } else {
       return { code: 0, lines: ['未指定释放范围：release <path>... 或 release --all'] }
     }
-    mine.claims = mine.claims.filter((c) => !toRelease.includes(c))
-    mine.lastSeenAt = ctx.now
-    if (mine.claims.length === 0 && !mine.note) {
-      delete reg.sessions[ctx.tag]
-    } else {
-      reg.sessions[ctx.tag] = mine
-    }
-    await saveRegistry(ctx.stateDir, reg)
-    const lines = [
+    for (const rel of toRelease) await removeClaim(ctx.repoRoot, rel)
+    const remaining = mine.filter((s) => !toRelease.includes(s.rel)).map((s) => s.rel)
+    lines.push(
       '已释放：' + (toRelease.length ? toRelease.join(', ') : '（无匹配认领）'),
-      mine.claims.length ? '剩余认领：' + mine.claims.join(', ') : '认领已清空。',
-    ]
+      remaining.length ? '剩余认领：' + remaining.join(', ') : '认领已清空。',
+    )
     // 解锁检查：本次释放的路径（或指向本会话的）有待合并内容 → 自动尝试无冲突合并并提示。
     const pendingLines = await pendingUnlockCheck(ctx, toRelease, ctx.tag)
     if (pendingLines.length > 0) lines.push('', ...pendingLines)
@@ -430,7 +726,6 @@ async function cmdRelease(ctx, opts, paths) {
 
 async function cmdWho(ctx, paths) {
   if (paths.length === 0) return { code: 1, lines: ['用法：who <path>...'] }
-  const reg = await loadRegistry(ctx.stateDir)
   const lines = []
   for (const p of paths) {
     const n = normPath(p, ctx.repoRoot)
@@ -438,25 +733,35 @@ async function cmdWho(ctx, paths) {
       lines.push(p + '：路径越出仓库根')
       continue
     }
-    const holders = Object.keys(reg.sessions).filter((t) => pathConflict(reg.sessions[t].claims, [n]))
-    lines.push(n + '：' + (holders.length ? '被 ' + holders.join('、') + ' 认领' : '无人占用'))
+    const holders = []
+    for (const { data } of await probeOverlapping(ctx.repoRoot, n)) holders.push(data.tag)
+    const uniq = [...new Set(holders)]
+    lines.push(n + '：' + (uniq.length ? '被 ' + uniq.join('、') + ' 认领' : '无人占用'))
   }
   return { code: 0, lines }
 }
 
 async function cmdPrune(ctx) {
-  return withLock(ctx.stateDir, async () => {
-    const reg = await loadRegistry(ctx.stateDir)
-    const stale = Object.keys(reg.sessions).filter((t) => ctx.now - reg.sessions[t].lastSeenAt > ctx.staleMs)
-    for (const t of stale) delete reg.sessions[t]
-    const orphan = sweepOrphans(reg) // 顺带清进程已死的崩溃残留
-    await saveRegistry(ctx.stateDir, reg)
+  return withLock(ctx.repoRoot, async () => {
+    const stale = new Set()
+    const orphan = new Set()
+    for (const { rel, data } of await walkClaimSidecars(ctx.repoRoot, ctx.repoRoot)) {
+      if (isOrphan(data)) {
+        await removeClaim(ctx.repoRoot, rel)
+        orphan.add(data.tag)
+      } else if (!isActive(data, ctx.now, ctx.staleMs)) {
+        await removeClaim(ctx.repoRoot, rel)
+        stale.add(data.tag)
+      }
+    }
+    const staleArr = [...stale]
+    const orphanArr = [...orphan]
     const lines = []
-    if (stale.length > 0) lines.push('已清理 stale 会话：' + stale.join('、'))
-    if (orphan.length > 0) lines.push('已清理孤儿会话（进程已退出）：' + orphan.join('、'))
+    if (staleArr.length > 0) lines.push('已清理 stale 会话：' + staleArr.join('、'))
+    if (orphanArr.length > 0) lines.push('已清理孤儿会话（进程已退出）：' + orphanArr.join('、'))
     if (lines.length === 0) lines.push('没有 stale 会话。')
-    if (stale.length > 0 || orphan.length > 0) {
-      const warn = await appendAudit(ctx, { at: ctx.now, tag: ctx.tag, type: 'prune', paths: [...stale, ...orphan] })
+    if (staleArr.length > 0 || orphanArr.length > 0) {
+      const warn = await appendAudit(ctx, { at: ctx.now, tag: ctx.tag, type: 'prune', paths: [...staleArr, ...orphanArr] })
       if (warn) lines.push('⚠️ ' + warn)
     }
     return { code: 0, lines }
@@ -464,53 +769,42 @@ async function cmdPrune(ctx) {
 }
 
 async function cmdDrop(ctx, opts, target) {
-  return withLock(ctx.stateDir, async () => {
-    const reg = await loadRegistry(ctx.stateDir)
-    const s = reg.sessions[target]
-    if (!s) return { code: 0, lines: ['没有会话 ' + target + '。'] }
-    const stale = ctx.now - s.lastSeenAt > ctx.staleMs
-    if (target !== ctx.tag && !stale && !opts.force) {
+  return withLock(ctx.repoRoot, async () => {
+    const mine = (await walkClaimSidecars(ctx.repoRoot, ctx.repoRoot)).filter((s) => s.data.tag === target)
+    if (mine.length === 0) return { code: 0, lines: ['没有会话 ' + target + '。'] }
+    const active = mine.some((s) => isActive(s.data, ctx.now, ctx.staleMs))
+    if (target !== ctx.tag && active && !opts.force) {
       return { code: 1, lines: [target + ' 仍活跃，drop 需要 --force（会丢弃其认领记录）。'] }
     }
-    delete reg.sessions[target]
-    await saveRegistry(ctx.stateDir, reg)
+    for (const { rel } of mine) await removeClaim(ctx.repoRoot, rel)
     const warn = await appendAudit(ctx, { at: ctx.now, tag: ctx.tag, type: 'drop', path: target })
     return { code: 0, lines: warn ? ['已移除会话 ' + target + '。', '⚠️ ' + warn] : ['已移除会话 ' + target + '。'] }
   })
 }
 
-// ---------- 待合并区（pending）----------
+// ---------- 待合并区（pending 边车）----------
 //
 // 场景：会话 B 想改一个被活跃会话 A 认领的文件（如 README.md）。按协议 B 不能
-// 直接改；与其干等，B 可以把「改好的新内容」写进待合并区（stateDir/pending/
-// <路径>/），A release（解锁）时会自动检查并提示待合并内容，随后由 B（或任一会话）
+// 直接改；与其干等，B 可以把「改好的新内容」写进待合并边车（<路径>.dshpending/），
+// A release（解锁）时会自动检查并提示待合并内容，随后由 B（或任一会话）
 // 用 `pending apply` 做三路合并落盘。
 //
-// 存储结构（全部在 stateDir/pending/ 下，本地工程面，永不入库）：
-//   pending/<relpath>/content     待合并的新文件内容
-//   pending/<relpath>/base        写入时 git HEAD 版本的内容（三路合并的公共祖先）
-//   pending/<relpath>/meta.json   { pender, claimedBy, at, baseSha }
+// 存储结构（边车，与被保护文件同目录）：
+//   <relpath>.dshpending/content     待合并的新文件内容
+//   <relpath>.dshpending/base        写入时 git HEAD 版本的内容（三路合并的公共祖先）
+//   <relpath>.dshpending/meta.json   { pender, claimedBy, at, baseSha }
 
-export function pendingRoot(stateDir) {
-  return join(stateDir, 'pending')
-}
-
-export function pendingEntryDir(stateDir, rel) {
-  return join(stateDir, 'pending', rel)
-}
-
-export async function loadPendingMeta(stateDir, rel) {
+export async function loadPendingMeta(repoRoot, rel) {
   try {
-    return JSON.parse(await readFile(join(pendingEntryDir(stateDir, rel), 'meta.json'), 'utf8'))
+    return JSON.parse(await readFile(join(pendingSidecarDir(repoRoot, rel), 'meta.json'), 'utf8'))
   } catch (e) {
     if (e.code === 'ENOENT') return null
     throw e
   }
 }
 
-// 递归收集 pending 条目 [{ rel, meta }]，按路径排序；目录不存在返回 []。
-export async function listPendingEntries(stateDir) {
-  const root = pendingRoot(stateDir)
+// 递归收集 pending 边车 [{ rel, meta }]，按路径排序；无则返回 []。
+export async function listPendingEntries(repoRoot) {
   const out = []
   async function walk(dir) {
     let entries
@@ -522,14 +816,21 @@ export async function listPendingEntries(stateDir) {
     for (const e of entries) {
       const full = join(dir, e.name)
       if (e.isDirectory()) {
+        if (e.name.endsWith(PENDING_SUFFIX)) {
+          const rel = relative(repoRoot, full).replace(/\\/g, '/').slice(0, -PENDING_SUFFIX.length)
+          try {
+            out.push({ rel, meta: JSON.parse(await readFile(join(full, 'meta.json'), 'utf8')) })
+          } catch {
+            // 破损的 pending 边车跳过（不阻断枚举）
+          }
+          continue
+        }
+        if (SKIP_DIRS.has(e.name)) continue
         await walk(full)
-      } else if (e.name === 'meta.json') {
-        const rel = relative(root, dir).replace(/\\/g, '/')
-        out.push({ rel, meta: JSON.parse(await readFile(full, 'utf8')) })
       }
     }
   }
-  await walk(root)
+  await walk(repoRoot)
   out.sort((a, b) => a.rel.localeCompare(b.rel))
   return out
 }
@@ -541,7 +842,7 @@ function fmtPendingMeta(rel, meta) {
 // 解锁检查：release 后调用。对被释放路径（或指向释放会话）的 pending 条目**自动尝试**
 // 无冲突三路合并：成功落盘并清除；失败（占用/缺 base/冲突/文件缺失）保留并提示手动。
 async function pendingUnlockCheck(ctx, released, releasedBy) {
-  const all = await listPendingEntries(ctx.stateDir)
+  const all = await listPendingEntries(ctx.repoRoot)
   const hits = all.filter(
     (p) => p.meta.claimedBy === releasedBy || released.some((r) => p.rel === r || p.rel.startsWith(r + '/')),
   )
@@ -583,13 +884,14 @@ async function pendingUnlockCheck(ctx, released, releasedBy) {
 //   { ok: false, reason, detail? }  未完成合并（条目保留）
 // reason: 'no-entry' | 'occupied' | 'no-file' | 'no-base' | 'conflicts'（已写冲突标记）| 'merge-failed'
 async function mergePendingEntry(ctx, n) {
-  const meta = await loadPendingMeta(ctx.stateDir, n)
+  const meta = await loadPendingMeta(ctx.repoRoot, n)
   if (!meta) return { ok: false, reason: 'no-entry' }
-  const reg = await loadRegistry(ctx.stateDir)
-  const holders = Object.keys(reg.sessions).filter((t) => pathConflict(reg.sessions[t].claims, [n]))
-  const active = holders.filter((t) => ctx.now - reg.sessions[t].lastSeenAt <= ctx.staleMs)
-  if (active.length > 0) return { ok: false, reason: 'occupied', detail: active.join('、') }
-  const dir = pendingEntryDir(ctx.stateDir, n)
+  const holders = []
+  for (const { data } of await probeOverlapping(ctx.repoRoot, n)) {
+    if (blocksAsActive(data, ctx.now, ctx.staleMs)) holders.push(data.tag)
+  }
+  if (holders.length > 0) return { ok: false, reason: 'occupied', detail: [...new Set(holders)].join('、') }
+  const dir = pendingSidecarDir(ctx.repoRoot, n)
   const currentPath = join(ctx.repoRoot, n)
   let current
   try {
@@ -674,7 +976,7 @@ async function cmdPending(ctx, opts, sub, rest) {
   //   写入：pending <path> <内容文件|->
   //   操作：pending list | show <path> | apply <path> | drop <path>
   if (sub === 'list') {
-    const all = await listPendingEntries(ctx.stateDir)
+    const all = await listPendingEntries(ctx.repoRoot)
     if (all.length === 0) return { code: 0, lines: ['待合并区为空。'] }
     return { code: 0, lines: ['待合并内容（' + all.length + ' 项）：', ...all.map((p) => '  - ' + fmtPendingMeta(p.rel, p.meta))] }
   }
@@ -685,24 +987,24 @@ async function cmdPending(ctx, opts, sub, rest) {
     if (n === null || n === '.') return { code: 1, lines: ['拒绝操作 ' + rest[0] + '：路径越出仓库根或为整仓库'] }
 
     if (sub === 'show') {
-      const meta = await loadPendingMeta(ctx.stateDir, n)
+      const meta = await loadPendingMeta(ctx.repoRoot, n)
       if (!meta) return { code: 1, lines: [n + ' 没有待合并内容。'] }
-      const content = await readFile(join(pendingEntryDir(ctx.stateDir, n), 'content'), 'utf8')
+      const content = await readFile(join(pendingSidecarDir(ctx.repoRoot, n), 'content'), 'utf8')
       return { code: 0, lines: [fmtPendingMeta(n, meta), '---', content, '---'] }
     }
 
     if (sub === 'drop') {
-      return withLock(ctx.stateDir, async () => {
-        const meta = await loadPendingMeta(ctx.stateDir, n)
+      return withLock(ctx.repoRoot, async () => {
+        const meta = await loadPendingMeta(ctx.repoRoot, n)
         if (!meta) return { code: 1, lines: [n + ' 没有待合并内容。'] }
-        await rmSync(join(pendingEntryDir(ctx.stateDir, n)), { recursive: true, force: true })
+        await rmSync(pendingSidecarDir(ctx.repoRoot, n), { recursive: true, force: true })
         const warn = await appendAudit(ctx, { at: ctx.now, tag: ctx.tag, type: 'pending-drop', path: n })
         return { code: 0, lines: warn ? ['已丢弃待合并内容：' + n + '（来自 ' + meta.pender + '）', '⚠️ ' + warn] : ['已丢弃待合并内容：' + n + '（来自 ' + meta.pender + '）'] }
       })
     }
 
     // apply：三路合并
-    return withLock(ctx.stateDir, async () => {
+    return withLock(ctx.repoRoot, async () => {
       const r = await mergePendingEntry(ctx, n)
       if (r.ok) {
         const warn = await appendAudit(ctx, { at: ctx.now, tag: ctx.tag, type: 'pending-apply', path: n, detail: '已合并' })
@@ -732,14 +1034,18 @@ async function cmdPending(ctx, opts, sub, rest) {
   if (n === null || n === '.') return { code: 1, lines: ['拒绝操作 ' + sub + '：路径越出仓库根或为整仓库'] }
   const contentFile = rest[0]
   if (!contentFile) return { code: 1, lines: ['用法：pending <path> <内容文件>（- 表示从 stdin 读）'] }
-  return withLock(ctx.stateDir, async () => {
-    const reg = await loadRegistry(ctx.stateDir)
-    const holders = Object.keys(reg.sessions).filter((t) => t !== ctx.tag && pathConflict(reg.sessions[t].claims, [n]))
-    const active = holders.filter((t) => ctx.now - reg.sessions[t].lastSeenAt <= ctx.staleMs)
+  return withLock(ctx.repoRoot, async () => {
+    const active = []
+    let anyStale = false
+    for (const { data } of await probeOverlapping(ctx.repoRoot, n)) {
+      if (data.tag === ctx.tag) continue
+      if (blocksAsActive(data, ctx.now, ctx.staleMs)) active.push(data.tag)
+      else anyStale = true
+    }
     if (active.length === 0) {
       return {
         code: 1,
-        lines: [n + ' 没有活跃会话占用——直接 claim 后修改即可，无需 pending。' + (holders.length ? '（对方已 stale，可 claim --force 接管）' : '')],
+        lines: [n + ' 没有活跃会话占用——直接 claim 后修改即可，无需 pending。' + (anyStale ? '（对方已 stale，可 claim --force 接管）' : '')],
       }
     }
     let content
@@ -748,7 +1054,7 @@ async function cmdPending(ctx, opts, sub, rest) {
     } catch (e) {
       return { code: 1, lines: ['读取内容失败：' + (e && e.message ? e.message : String(e))] }
     }
-    const dir = pendingEntryDir(ctx.stateDir, n)
+    const dir = pendingSidecarDir(ctx.repoRoot, n)
     await mkdir(dir, { recursive: true })
     await writeFile(join(dir, 'content'), content, 'utf8')
     const { baseSha, base } = await gitHeadInfo(n, ctx.repoRoot)
@@ -792,14 +1098,12 @@ export function parseArgs(argv) {
   return { opts, positional }
 }
 
-// run(argv, ctx?) — 可测入口：ctx.stateDir 重定向状态目录（测试用临时目录），
-// ctx.now 注入时钟（测试 stale），ctx.env 注入身份/超时环境变量，
-// ctx.repoRoot 注入仓库根（宿主集成传「当前会话工作区根」，缺省取本模块目录）。
+// run(argv, ctx?) — 可测入口：ctx.repoRoot 注入仓库根（宿主集成传「当前会话工作区根」，
+// 缺省取本模块目录），ctx.now 注入时钟（测试 stale），ctx.env 注入身份/超时环境变量。
 export async function run(argv, ctx = {}) {
   const env = ctx.env || process.env
   const repoRoot = ctx.repoRoot || MODULE_ROOT
   const full = {
-    stateDir: ctx.stateDir || stateDirOf(env, repoRoot),
     repoRoot,
     mergeFile: ctx.mergeFile,
     tag: resolveTag(argv, env),

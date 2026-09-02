@@ -9,6 +9,7 @@ import { existsSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import plugin from '../index.mjs'
+import { claimSidecarPath, pendingSidecarDir, readClaim } from '../claim.mjs'
 
 // ---------- mock ctx ----------
 
@@ -138,7 +139,7 @@ test('工具注册：8 个工具名 + 输出契约齐全', () => {
   }
 })
 
-test('claim_files 认领写入注册表；他人再认领被拒；who/status 可见；release 释放', async () => {
+test('claim_files 认领写边车；他人再认领被拒；who/status 可见；release 释放', async () => {
   const { ctx, tools } = mockCtx()
   plugin.apply(ctx, {})
   const root = await tmpRoot()
@@ -149,10 +150,10 @@ test('claim_files 认领写入注册表；他人再认领被拒；who/status 可
     assert.equal(claimed.ok, true, claimed.lines.join(' | '))
     assert.ok(claimed.lines.some((l) => l.includes('已认领：README.md')))
 
-    // 注册表持久化在 <root>/.dsh/dsh-file-claim/registry.json
-    const reg = JSON.parse(await readFile(join(root, '.dsh', 'dsh-file-claim', 'registry.json'), 'utf8'))
-    assert.deepEqual(reg.sessions['s-a'].claims, ['README.md'])
-    assert.equal(reg.sessions['s-a'].note, '改文档')
+    // 认领边车持久化在 <root>/README.md.dshclaim
+    const side = await readClaim(root, 'README.md')
+    assert.equal(side.tag, 's-a')
+    assert.equal(side.note, '改文档')
 
     // 其他活跃会话认领同一路径 → 拒绝
     const denied = await tools.get('claim_files').execute({ paths: ['README.md'] }, exec(b))
@@ -304,7 +305,7 @@ test('guardCommit（opt-in）：git commit 提交他人认领路径 deny；msg �
   }
 })
 
-test('心跳间隔自动清理 stale 会话（registry 不因残留会话无限增长）', async () => {
+test('心跳间隔自动清理 stale 会话（边车不因残留会话无限增长）', async () => {
   const { ctx, tools, agents, runInterval } = mockCtx()
   // 真实时间测试：staleMs 300 vs sleep 1200，留足余量避免时钟抖动导致偶发失败
   plugin.apply(ctx, { staleMs: 300 })
@@ -313,21 +314,17 @@ test('心跳间隔自动清理 stale 会话（registry 不因残留会话无限�
   const here = agent('s-here', root)
   agents.push(gone, here)
   try {
-    // 带 note 的会话（release 后记录会保留）——必须能被自动 prune 清掉
+    // 带 note 的会话（release 后边车清除）——必须能被自动 prune 清掉
     await tools.get('claim_files').execute({ paths: ['README.md'], note: '残留备注' }, exec(gone))
     await tools.get('claim_files').execute({ paths: ['LICENSE'] }, exec(here))
     // 模拟 s-gone 会话离开：从 agents 移除 → 心跳停止 → staleMs 后变 stale
     agents.splice(agents.indexOf(gone), 1)
     await new Promise((r) => setTimeout(r, 1200))
     await runInterval()
-    // s-gone 被自动 prune 清理；s-here 保留
-    await waitFor(async () => {
-      const reg = JSON.parse(await readFile(join(root, '.dsh', 'dsh-file-claim', 'registry.json'), 'utf8'))
-      return !reg.sessions['s-gone']
-    })
-    const reg = JSON.parse(await readFile(join(root, '.dsh', 'dsh-file-claim', 'registry.json'), 'utf8'))
-    assert.equal(reg.sessions['s-gone'], undefined)
-    assert.ok(reg.sessions['s-here'])
+    // s-gone 的边车被自动 prune 清理；s-here 保留
+    await waitFor(async () => (await readClaim(root, 'README.md')) === null)
+    assert.equal(await readClaim(root, 'README.md'), null)
+    assert.equal((await readClaim(root, 'LICENSE')).tag, 's-here')
   } finally {
     await rm(root, { recursive: true, force: true })
   }
@@ -343,13 +340,10 @@ test('agent/disposed 自动释放该会话全部认领', async () => {
     await tools.get('claim_files').execute({ paths: ['README.md', 'index.mjs'] }, exec(a))
     await tools.get('claim_files').execute({ paths: ['LICENSE'] }, exec(b))
     for (const h of listeners.get('agent/disposed') || []) h({ agent: a })
-    await waitFor(async () => {
-      const reg = JSON.parse(await readFile(join(root, '.dsh', 'dsh-file-claim', 'registry.json'), 'utf8'))
-      return !reg.sessions['s-a']
-    })
-    const reg = JSON.parse(await readFile(join(root, '.dsh', 'dsh-file-claim', 'registry.json'), 'utf8'))
-    assert.equal(reg.sessions['s-a'], undefined)
-    assert.deepEqual(reg.sessions['s-b'].claims, ['LICENSE'])
+    await waitFor(async () => (await readClaim(root, 'README.md')) === null)
+    assert.equal(await readClaim(root, 'README.md'), null)
+    assert.equal(await readClaim(root, 'index.mjs'), null)
+    assert.equal((await readClaim(root, 'LICENSE')).tag, 's-b')
   } finally {
     await rm(root, { recursive: true, force: true })
   }
@@ -421,8 +415,7 @@ test('命令执行：/claim（含引号备注）→ /claim-status → /release -
     const c1 = await invoke(claim)(' README.md --note "多 行 备注"', a)
     assert.equal(c1.kind, 'success', c1.text)
     assert.ok(c1.text.includes('已认领：README.md'))
-    const reg = JSON.parse(await readFile(join(root, '.dsh', 'dsh-file-claim', 'registry.json'), 'utf8'))
-    assert.equal(reg.sessions['s-a'].note, '多 行 备注')
+    assert.equal((await readClaim(root, 'README.md')).note, '多 行 备注')
 
     // 其他活跃会话 /claim 同一路径 → error
     const c2 = await invoke(claim)(' README.md', b)
@@ -438,15 +431,14 @@ test('命令执行：/claim（含引号备注）→ /claim-status → /release -
     const r1 = await invoke(release)(' --all', a)
     assert.equal(r1.kind, 'success')
     assert.ok(r1.text.includes('已释放：README.md'))
-    const reg2 = JSON.parse(await readFile(join(root, '.dsh', 'dsh-file-claim', 'registry.json'), 'utf8'))
-    // 带备注的会话释放后保留登记（仅清空认领），与 claim.mjs 语义一致
-    assert.deepEqual(reg2.sessions['s-a'].claims, [])
+    // 释放后边车清除（边车模式下无「带备注的空会话记录」）
+    assert.equal(await readClaim(root, 'README.md'), null)
   } finally {
     await rm(root, { recursive: true, force: true })
   }
 })
 
-test('状态目录迁移：≤0.1.7 旧目录 .dsh-file-claim/ 一次性继承到 .dsh/dsh-file-claim/（旧目录保留）', async () => {
+test('状态目录迁移：≤0.1.7 旧目录 .dsh-file-claim/ 一次性迁移为工作区边车（旧目录保留）', async () => {
   const { ctx, tools } = mockCtx()
   plugin.apply(ctx, {})
   const root = await tmpRoot()
@@ -466,19 +458,19 @@ test('状态目录迁移：≤0.1.7 旧目录 .dsh-file-claim/ 一次性继承�
     await writeFile(join(legacy, 'pending', 'README.md', 'content'), 'x\n', 'utf8')
     await writeFile(join(legacy, '.lock'), '{}', 'utf8')
 
-    // 任意工具调用触发继承；输出带迁移提示
+    // 任意工具调用触发迁移；输出带迁移提示
     const st = await tools.get('claim_status').execute({}, exec(a))
     assert.equal(st.ok, true, st.lines.join(' | '))
-    assert.ok(st.lines.some((l) => l.includes('已从旧状态目录 .dsh-file-claim/ 继承')))
+    assert.ok(st.lines.some((l) => l.includes('已把旧状态目录 .dsh-file-claim/ 迁移')))
 
-    // 新目录拿到完整状态：registry / audit / pending；瞬态 .lock 不复制
-    const next = join(root, '.dsh', 'dsh-file-claim')
-    assert.ok(existsSync(join(next, 'registry.json')))
-    assert.ok(existsSync(join(next, 'audit.jsonl')))
-    assert.ok(existsSync(join(next, 'pending', 'README.md', 'meta.json')))
-    assert.ok(!existsSync(join(next, '.lock')))
-    // 旧目录原样保留（复制不移动）
-    assert.ok(existsSync(join(legacy, 'registry.json')))
+    // 边车拿到完整状态：认领边车 / 待合并边车 / 根审计；瞬态 .lock 不迁移
+    assert.equal((await readClaim(root, 'README.md')).tag, 's-old')
+    assert.ok(existsSync(pendingSidecarDir(root, 'README.md')))
+    assert.ok(existsSync(join(pendingSidecarDir(root, 'README.md'), 'content')))
+    assert.ok(existsSync(join(root, '.dsh-file-claim.audit.jsonl')))
+    // 旧目录保留，registry.json 改名 marker 作幂等标记
+    assert.ok(existsSync(join(legacy, 'registry.json.migrated')))
+    assert.ok(!existsSync(join(legacy, 'registry.json')))
     assert.ok(existsSync(join(legacy, 'pending', 'README.md', 'content')))
 
     // 继承的状态是活的：s-old（stale）的占用对 claim 生效，force 可接管
@@ -490,13 +482,13 @@ test('状态目录迁移：≤0.1.7 旧目录 .dsh-file-claim/ 一次性继承�
 
     // 迁移提示只出现一次（后续调用不再带）
     const st2 = await tools.get('claim_status').execute({}, exec(a))
-    assert.ok(!st2.lines.some((l) => l.includes('已从旧状态目录')))
+    assert.ok(!st2.lines.some((l) => l.includes('已把旧状态目录')))
   } finally {
     await rm(root, { recursive: true, force: true })
   }
 })
 
-test('守卫只读兼容：继承前旧目录 registry 直接生效，且不触发迁移写入', async () => {
+test('守卫只读兼容：迁移前旧目录 registry 直接生效，且不触发迁移写入', async () => {
   const { ctx, listeners } = mockCtx()
   plugin.apply(ctx, {})
   const root = await tmpRoot()
@@ -515,12 +507,14 @@ test('守卫只读兼容：继承前旧目录 registry 直接生效，且不触�
       }),
       'utf8',
     )
-    // 未调用任何 claim 工具（未触发继承）——守卫直接按旧目录拦截
+    // 未调用任何 claim 工具（未触发迁移）——守卫直接按旧目录拦截
     const d = await pre({ name: 'write', arguments: { file_path: 'README.md' }, agent: b }, next)
     assert.equal(d.kind, 'deny')
     assert.ok(d.reason.includes('s-old'))
-    // 守卫只读：新目录不被创建（迁移留给下一次工具调用）
-    assert.ok(!existsSync(join(root, '.dsh', 'dsh-file-claim')))
+    // 守卫只读：不产生迁移标记、不写边车
+    assert.ok(existsSync(join(legacy, 'registry.json')))
+    assert.ok(!existsSync(join(legacy, 'registry.json.migrated')))
+    assert.equal(await readClaim(root, 'README.md'), null)
   } finally {
     await rm(root, { recursive: true, force: true })
   }
