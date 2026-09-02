@@ -195,7 +195,7 @@ Passed as plugin config in the bundle (`cordis.patch.yml`):
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `staleMs` | `7200000` (2h) | Heartbeat expiry before a session is considered stale |
-| `stateDirName` | `.dsh-file-claim` | Registry + pending area directory under the workspace root |
+| `stateDirName` | `.dsh/dsh-file-claim` | Registry + pending area directory under the workspace root (≤0.1.7 flat `.dsh-file-claim/` is inherited once; configuring that exact name keeps the old location, no migration) |
 | `guard` | `true` | Set `false` to disable the pre-execute write guard |
 | `guardCommit` | `false` | Opt-in: also deny `git commit` that explicitly stages paths actively claimed by another session |
 | `heartbeatMs` | `600000` (10min) | Fallback heartbeat interval |
@@ -209,8 +209,13 @@ Passed as plugin config in the bundle (`cordis.patch.yml`):
         guardCommit: true       # also guard explicit git commits
 ```
 
-The claim registry and pending area live in `<workspaceRoot>/<stateDirName>/` — recommend adding it
-to `.gitignore`. State survives restarts; nothing ever touches `.git/`.
+The claim registry and pending area live in `<workspaceRoot>/<stateDirName>/` (`<workspaceRoot>/.dsh/dsh-file-claim/`
+by default, since 0.2.0) — recommend adding it to `.gitignore`. When a workspace still carries the ≤0.1.7 flat
+`.dsh-file-claim/` directory, the first tool/command call **copies** its registry, audit log, and pending entries into
+the new location (the old directory is left in place — delete it manually once the new one looks right); the write
+guard also reads the old location until that first call, so protection is seamless across the upgrade. Mixed
+0.1.7 + 0.2.0 sessions on the same workspace do **not** share state after the copy — finish or restart the old
+sessions when upgrading. State survives restarts; nothing ever touches `.git/`.
 
 ## Audit Log
 
@@ -271,8 +276,10 @@ slow fallback for records without a pid (e.g. written by older versions).
 **Does this work across multiple repos?** Yes. The claim root is the workspace resolved from the
 session's cwd (`workspaceRegistry`), falling back to cwd — parallel repos are isolated by design.
 
-**Where is state stored?** `<workspaceRoot>/.dsh-file-claim/` (registry, pending area, audit).
-Add it to `.gitignore`; it survives restarts and never touches `.git/`.
+**Where is state stored?** `<workspaceRoot>/.dsh/dsh-file-claim/` (registry, pending area, audit).
+Add it to `.gitignore`; it survives restarts and never touches `.git/`. Workspaces upgraded from ≤0.1.7
+have their old `.dsh-file-claim/` state copied into the new location on the first tool/command call
+(the old directory is kept; delete it manually once verified).
 
 **Why can't the model see the claim tools?** Model-visible tools depend on the deployment's tool
 presentation/restrictions (like every plugin tool). The plugin registers globally via
@@ -289,7 +296,7 @@ self-rotates at 1 MB. Both stay bounded in normal use.
 ## Development
 
 ```sh
-npm test        # node --test: claim.mjs unit tests (17) + index.mjs mock-ctx integration (11)
+npm test        # node --test: claim.mjs unit tests (20) + index.mjs mock-ctx integration (13)
 npm pack --dry-run
 ```
 

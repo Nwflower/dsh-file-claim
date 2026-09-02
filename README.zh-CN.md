@@ -183,7 +183,7 @@ shell 路径解析（`bash`/`pwsh`）为尽力而为：只提取**重定向目�
 | 键 | 默认 | 含义 |
 | --- | --- | --- |
 | `staleMs` | `7200000`（2h） | 心跳过期多久视为 stale |
-| `stateDirName` | `.dsh-file-claim` | 工作区根下的注册表 + 待合并区目录名 |
+| `stateDirName` | `.dsh/dsh-file-claim` | 工作区根下的注册表 + 待合并区目录名（≤0.1.7 的平铺 `.dsh-file-claim/` 会被一次性继承；显式配置为该名字则沿用旧位置、不迁移） |
 | `guard` | `true` | 设 `false` 关闭 pre-execute 写入守卫 |
 | `guardCommit` | `false` | 可选：额外拦截 `git commit` 显式提交其他会话活跃认领的路径 |
 | `heartbeatMs` | `600000`（10min） | 兜底心跳间隔 |
@@ -197,8 +197,11 @@ shell 路径解析（`bash`/`pwsh`）为尽力而为：只提取**重定向目�
         guardCommit: true       # 同时守卫显式 git commit
 ```
 
-认领注册表与待合并区位于 `<工作区根>/<stateDirName>/`——建议加入 `.gitignore`。状态跨重启
-保留；绝不触碰 `.git/`。
+认领注册表与待合并区位于 `<工作区根>/<stateDirName>/`（0.2.0 起默认 `<工作区根>/.dsh/dsh-file-claim/`）
+——建议加入 `.gitignore`。工作区仍存在 ≤0.1.7 的平铺 `.dsh-file-claim/` 目录时，第一次工具/命令调用会
+**复制**继承其中的注册表、审计日志与待合并条目到新位置（旧目录原样保留——确认新目录无误后可手动删除）；
+继承发生前的写入守卫也直接读旧目录，升级期间保护无缝衔接。同一工作区**混跑** 0.1.7 与 0.2.0 会话时，
+复制之后两边不共享状态——升级时请先结束或重启旧会话。状态跨重启保留；绝不触碰 `.git/`。
 
 ## 审计日志
 
@@ -250,8 +253,9 @@ apply 语义（`pending_apply`）：用 `git merge-file` 对 `current × base ×
 **支持多仓库并行吗？** 支持。认领根 = 会话 cwd 解析出的工作区（`workspaceRegistry`），
 无工作区时回退 cwd——多仓库天然隔离。
 
-**状态存在哪？** `<工作区根>/.dsh-file-claim/`（注册表、待合并区、审计）。建议加入
-`.gitignore`；跨重启保留，绝不触碰 `.git/`。
+**状态存在哪？** `<工作区根>/.dsh/dsh-file-claim/`（注册表、待合并区、审计）。建议加入
+`.gitignore`；跨重启保留，绝不触碰 `.git/`。从 ≤0.1.7 升级的工作区，旧 `.dsh-file-claim/`
+里的状态会在第一次工具/命令调用时复制到新位置（旧目录保留，确认后可手动删除）。
 
 **为什么模型看不到 claim 工具？** 模型可见工具取决于部署的工具展示/限制（与所有插件工具
 相同）。插件经 `ctx.tools.register` 全局注册，与官方工具包同一路径。
@@ -265,7 +269,7 @@ apply 语义（`pending_apply`）：用 `git merge-file` 对 `current × base ×
 ## 开发
 
 ```sh
-npm test        # node --test：claim.mjs 单测（17）+ index.mjs mock ctx 集成（11）
+npm test        # node --test：claim.mjs 单测（20）+ index.mjs mock ctx 集成（13）
 npm pack --dry-run
 ```
 

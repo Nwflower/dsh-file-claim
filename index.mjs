@@ -11,8 +11,9 @@
 //      deny（read 不拦截：读取不构成修改，认领只保护写面）；bash/pwsh 只识别
 //      重定向目标与显式写命令目标（引号字面量不视为写目标，fail-open）；
 //      guardCommit:true 时额外拦截 `git commit` 显式提交他人认领路径（opt-in）；
-//   5. 注册表持久化：工作区本地文件（<repoRoot>/.dsh-file-claim/registry.json，
+//   5. 注册表持久化：工作区本地文件（<repoRoot>/.dsh/dsh-file-claim/registry.json，
 //      原子写 + 互斥锁），由 claim.mjs 纯逻辑承担——零 DSH 依赖、跨重启可恢复；
+//      检测到 ≤0.1.7 的平铺旧目录 .dsh-file-claim/ 时一次性**复制**继承（旧目录保留）；
 //   6. 认领根：当前会话 cwd 经 workspaceRegistry.resolveByPath 解析的工作区，无
 //      工作区时回退 cwd（多仓库并行天然隔离）。
 //
@@ -20,12 +21,13 @@
 
 import { join } from 'node:path'
 import { existsSync } from 'node:fs'
-import { mkdtemp, writeFile, rm } from 'node:fs/promises'
+import { mkdtemp, writeFile, rm, mkdir, copyFile, readdir } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { run, normPath, loadRegistry, pathConflict } from './claim.mjs'
+import { run, normPath, loadRegistry, pathConflict, withLock } from './claim.mjs'
 
 const DEFAULT_STALE_MS = 2 * 60 * 60 * 1000
-const DEFAULT_STATE_DIR = '.dsh-file-claim'
+const DEFAULT_STATE_DIR = '.dsh/dsh-file-claim'
+const LEGACY_STATE_DIR = '.dsh-file-claim' // ≤0.1.7 的平铺状态目录；新位置无注册表时一次性继承
 const DEFAULT_HEARTBEAT_MS = 10 * 60 * 1000
 
 // 写面工具（read 放行：读取不修改内容）
@@ -80,18 +82,95 @@ async function resolveRepoRoot(ctx, cwd) {
   return root
 }
 
-// 构造 claim.mjs run() 的上下文（状态目录 = 工作区根的 .dsh-file-claim/）
+// ---------- 状态目录（新默认 .dsh/dsh-file-claim + ≤0.1.7 旧目录一次性继承） ----------
+
+// 递归复制状态树（registry / audit / pending 均为小文件，继承时整体拷贝，跳过瞬态 .lock）。
+async function copyTree(src, dest) {
+  await mkdir(dest, { recursive: true })
+  for (const e of await readdir(src, { withFileTypes: true })) {
+    if (e.name === '.lock') continue
+    if (e.isDirectory()) await copyTree(join(src, e.name), join(dest, e.name))
+    else await copyFile(join(src, e.name), join(dest, e.name))
+  }
+}
+
+// 守卫只读路径：新位置无注册表而旧目录有 → 读旧目录（迁移留给下一次工具调用，
+// 守卫绝不因迁移持锁而变慢/失败）。其余情况用新值。
+function readonlyStateDir(repoRoot, config) {
+  const next = join(repoRoot, config.stateDirName)
+  if (config.stateDirName !== LEGACY_STATE_DIR) {
+    const legacy = join(repoRoot, LEGACY_STATE_DIR)
+    if (!existsSync(join(next, 'registry.json')) && existsSync(join(legacy, 'registry.json'))) return legacy
+  }
+  return next
+}
+
+// 解析状态目录（每工作区一次，记忆化）：默认新位置；新位置无注册表且存在 ≤0.1.7 旧目录时，
+// 持新目录锁一次性继承（复制 registry / audit / pending；复制不移动，旧目录原样保留；
+// 并发会话谁先继承都得到同一份）。继承失败大声警告并从空状态开始（旧目录未动，可重试）。
+// 显式配置旧目录名 → 原样使用，不迁移。
+const stateDirMemo = new Map()
+
+async function resolveStateDir(repoRoot, config) {
+  const key = repoRoot + '\0' + config.stateDirName
+  if (stateDirMemo.has(key)) return stateDirMemo.get(key)
+  const next = join(repoRoot, config.stateDirName)
+  let res = { stateDir: next, inherited: false, warn: null }
+  if (config.stateDirName !== LEGACY_STATE_DIR) {
+    const legacy = join(repoRoot, LEGACY_STATE_DIR)
+    if (!existsSync(join(next, 'registry.json')) && existsSync(join(legacy, 'registry.json'))) {
+      try {
+        await withLock(next, async () => {
+          if (existsSync(join(next, 'registry.json'))) return // 并发会话已完成继承
+          await copyFile(join(legacy, 'registry.json'), join(next, 'registry.json'))
+          if (existsSync(join(legacy, 'audit.jsonl'))) {
+            await copyFile(join(legacy, 'audit.jsonl'), join(next, 'audit.jsonl'))
+          }
+          if (existsSync(join(legacy, 'pending'))) {
+            await copyTree(join(legacy, 'pending'), join(next, 'pending'))
+          }
+          res = { stateDir: next, inherited: true, warn: null }
+        })
+      } catch (e) {
+        const msg = e && e.message ? e.message : String(e)
+        res = {
+          stateDir: next,
+          inherited: false,
+          warn: '旧状态目录继承失败（' + msg + '）：已从空状态开始；旧目录 ' + LEGACY_STATE_DIR + '/ 未动，可重试或手动迁移。',
+        }
+      }
+    }
+  }
+  stateDirMemo.set(key, res)
+  return res
+}
+
+// 状态目录迁移提示：继承成功提示一次（翻转记忆化对象上的标志）；继承失败每次都大声警告。
+function stateDirNotes(base) {
+  const state = base.state
+  if (!state) return []
+  if (state.warn) return ['⚠️ ' + state.warn]
+  if (state.inherited) {
+    state.inherited = false
+    return ['ℹ️ 已从旧状态目录 ' + LEGACY_STATE_DIR + '/ 继承认领状态（旧目录保留未动，确认无误后可手动删除）。']
+  }
+  return []
+}
+
+// 构造 claim.mjs run() 的上下文（状态目录 = 工作区根的 .dsh/dsh-file-claim/，含继承结果）
 async function claimCtx(ctx, config, agent) {
   const cwd = agent && agent.session && agent.session.header ? agent.session.header.cwd : undefined
   if (!cwd) return null
   const repoRoot = await resolveRepoRoot(ctx, cwd)
   if (!repoRoot) return null
+  const state = await resolveStateDir(repoRoot, config)
   return {
-    stateDir: join(repoRoot, config.stateDirName),
+    stateDir: state.stateDir,
     repoRoot,
     env: {},
     now: Date.now(),
     staleMs: config.staleMs,
+    state, // 记忆化的继承结果对象：迁移提示消费一次、失败警告持续大声
   }
 }
 
@@ -121,7 +200,7 @@ function makeClaimTool(ctx, config, { name, description, properties, required, b
         const argv = Array.isArray(built) ? built : built.argv
         if (!Array.isArray(built)) cleanup = built.cleanup || null
         const res = await run(argv, { ...base, env: { ...base.env, DSH_SESSION_ID: tag } })
-        return { ok: res.code === 0, lines: res.lines }
+        return { ok: res.code === 0, lines: [...res.lines, ...stateDirNotes(base)] }
       } catch (e) {
         return { ok: false, lines: ['错误：' + (e && e.message ? e.message : String(e))] }
       } finally {
@@ -276,9 +355,8 @@ function defineCommands(ctx, config) {
       ...base,
       env: { ...base.env, DSH_SESSION_ID: tag },
     })
-    return res.code === 0
-      ? { kind: 'success', text: res.lines.join('\n') }
-      : { kind: 'error', text: res.lines.join('\n') }
+    const text = [...res.lines, ...stateDirNotes(base)].join('\n')
+    return res.code === 0 ? { kind: 'success', text } : { kind: 'error', text }
   }
 
   const defs = [
@@ -456,7 +534,7 @@ async function guardDenyReason(ctx, config, exec) {
   if (!cwd) return null
   const repoRoot = await resolveRepoRoot(ctx, cwd)
   if (!repoRoot) return null // 工作区根不可用（跨系统路径/不存在）→ 放行
-  const stateDir = join(repoRoot, config.stateDirName)
+  const stateDir = readonlyStateDir(repoRoot, config)
   let reg
   try {
     reg = await loadRegistry(stateDir)

@@ -166,6 +166,7 @@ function fmtAuditEntry(e) {
 }
 
 // ---------- 互斥锁（'wx' 独占创建，跨进程原子） ----------
+// withLock 导出供 index.mjs 复用：状态目录一次性继承迁移同样需要持新目录锁串行。
 
 async function acquireLock(stateDir) {
   await ensureStateDir(stateDir)
@@ -200,7 +201,7 @@ async function releaseLock(stateDir) {
   await unlink(join(stateDir, '.lock')).catch(() => {})
 }
 
-async function withLock(stateDir, fn) {
+export async function withLock(stateDir, fn) {
   await acquireLock(stateDir)
   try {
     return await fn()

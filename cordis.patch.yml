@@ -3,10 +3,11 @@
 #   - id: dsh-file-claim
 #     name: dsh-file-claim
 #     config:
-#       staleMs: 7200000        # 心跳过期阈值（默认 2h）
-#       stateDirName: .dsh-file-claim  # 工作区根下的状态目录名
-#       guard: true             # false 关闭 pre-execute 写入守卫
-#       heartbeatMs: 600000     # 兜底心跳间隔（默认 10min）
+#       staleMs: 7200000            # 心跳过期阈值（默认 2h）
+#       stateDirName: .dsh/dsh-file-claim  # 工作区根下的状态目录名（显式配置为
+#                                          # .dsh-file-claim 时沿用旧位置、不迁移）
+#       guard: true                 # false 关闭 pre-execute 写入守卫
+#       heartbeatMs: 600000         # 兜底心跳间隔（默认 10min）
 - insert:
     - id: dsh-file-claim
       name: dsh-file-claim
